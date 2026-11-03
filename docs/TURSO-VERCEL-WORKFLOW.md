@@ -251,6 +251,10 @@ boleh berisi secret.
   melalui libSQL.
 - Worker membaca antrean yang sama dari Turso. Jalankan satu worker aktif atau
   tambahkan locking/claim atomik sebelum menjalankan lebih dari satu replika.
+- Pada Render worker, set `NODE_OPTIONS=--max-old-space-size=384` agar proses
+  melakukan restart sebelum melewati batas RAM service (misalnya 512 MB).
+  Pantau log metrik `heap` dan `rss` worker; opsi ini bukan pengganti investigasi
+  jika RSS terus naik setelah antrean kosong.
 - Simpan session Instagram di Turso atau secret manager worker, bukan di
   filesystem deployment Vercel.
 - Pilih region Turso dekat region function utama untuk mengurangi latency.

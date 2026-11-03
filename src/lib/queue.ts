@@ -1,11 +1,19 @@
 import { and, asc, count, eq, gte, lt, lte } from "drizzle-orm";
-import { db, toSqliteDateTime } from "./db";
+import { db, toSqliteDateTime, withDbTimeout } from "./db";
 import { botStatuses, menfess } from "./schema";
 
 export interface QueueOptions {
   minDelaySeconds: number;
   maxDelaySeconds: number;
   maxDailyPosts: number;
+}
+
+const BOT_STATUS_CACHE_TTL_MS = 20_000;
+let cachedBotStatus: typeof botStatuses.$inferSelect | undefined;
+let cachedBotStatusAt = 0;
+
+export async function seedBotStatus() {
+  await withDbTimeout(db.insert(botStatuses).values({ id: 1, isHalted: false }).onConflictDoNothing());
 }
 
 /**
@@ -45,14 +53,14 @@ export function getStartOfTodayWib(): Date {
 export async function recoverHangingJobs(): Promise<number> {
   const tenMinutesAgo = toSqliteDateTime(new Date(Date.now() - 10 * 60 * 1000));
 
-  const stuckJobs = await db
+  const stuckJobs = await withDbTimeout(db
     .update(menfess)
     .set({
       status: "pending",
       errorMessage: "Recovered from hanging processing state upon restart.",
     })
     .where(and(eq(menfess.status, "processing"), lt(menfess.createdAt, tenMinutesAgo)))
-    .returning({ id: menfess.id });
+    .returning({ id: menfess.id }));
 
   if (stuckJobs.length > 0) {
     console.log(`[Queue] Recovered ${stuckJobs.length} hanging jobs back to 'pending'.`);
@@ -67,10 +75,10 @@ export async function recoverHangingJobs(): Promise<number> {
 export async function getTodayPublishedCount(): Promise<number> {
   const startOfDay = getStartOfTodayWib();
 
-  const [result] = await db
+  const [result] = await withDbTimeout(db
     .select({ value: count() })
     .from(menfess)
-    .where(and(eq(menfess.status, "published"), gte(menfess.publishedAt, toSqliteDateTime(startOfDay))));
+    .where(and(eq(menfess.status, "published"), gte(menfess.publishedAt, toSqliteDateTime(startOfDay)))));
   return result?.value ?? 0;
 }
 
@@ -78,12 +86,12 @@ export async function getTodayPublishedCount(): Promise<number> {
  * Gets the next pending menfess message strictly ordered from oldest to newest (FIFO: asc createdAt, asc id)
  */
 export async function getNextPendingMenfess() {
-  const [job] = await db
+  const [job] = await withDbTimeout(db
     .select()
     .from(menfess)
     .where(eq(menfess.status, "pending"))
     .orderBy(asc(menfess.createdAt), asc(menfess.id))
-    .limit(1);
+    .limit(1));
   return job;
 }
 
@@ -91,17 +99,17 @@ export async function getNextPendingMenfess() {
  * Calculates the 1-based position of a pending menfess in the queue (FIFO: oldest to newest).
  */
 export async function getQueuePosition(menfessId: number): Promise<number> {
-  const [target] = await db
+  const [target] = await withDbTimeout(db
     .select({ id: menfess.id })
     .from(menfess)
-    .where(eq(menfess.id, menfessId));
+    .where(eq(menfess.id, menfessId)));
 
   if (!target) return 1;
 
-  const [result] = await db
+  const [result] = await withDbTimeout(db
     .select({ value: count() })
     .from(menfess)
-    .where(and(eq(menfess.status, "pending"), lte(menfess.id, menfessId)));
+    .where(and(eq(menfess.status, "pending"), lte(menfess.id, menfessId))));
 
   return Math.max(1, result?.value ?? 1);
 }
@@ -112,10 +120,10 @@ export async function getQueuePosition(menfessId: number): Promise<number> {
 export async function getQueueInfo() {
   const config = getQueueConfig();
   const todayPublishedCount = await getTodayPublishedCount();
-  const [pendingResult] = await db
+  const [pendingResult] = await withDbTimeout(db
     .select({ value: count() })
     .from(menfess)
-    .where(eq(menfess.status, "pending"));
+    .where(eq(menfess.status, "pending")));
 
   const pendingCount = pendingResult?.value ?? 0;
   const isDailyLimitReached = todayPublishedCount >= config.maxDailyPosts;
@@ -142,9 +150,13 @@ export function getRandomDelayMs(minSec: number, maxSec: number): number {
 /**
  * Gets current persistent bot status from database
  */
-export async function getBotStatus() {
-  await db.insert(botStatuses).values({ id: 1, isHalted: false }).onConflictDoNothing();
-  const [status] = await db.select().from(botStatuses).where(eq(botStatuses.id, 1));
+export async function getBotStatus(forceRefresh = false) {
+  if (!forceRefresh && cachedBotStatus && Date.now() - cachedBotStatusAt < BOT_STATUS_CACHE_TTL_MS) {
+    return cachedBotStatus;
+  }
+  const [status] = await withDbTimeout(db.select().from(botStatuses).where(eq(botStatuses.id, 1)));
+  cachedBotStatus = status;
+  cachedBotStatusAt = Date.now();
   return status;
 }
 
@@ -153,7 +165,7 @@ export async function getBotStatus() {
  */
 export async function setBotHalted(reason: string) {
   const now = toSqliteDateTime();
-  await db
+  await withDbTimeout(db
     .insert(botStatuses)
     .values({ id: 1, isHalted: true, haltReason: reason, haltedAt: now })
     .onConflictDoUpdate({
@@ -164,8 +176,9 @@ export async function setBotHalted(reason: string) {
         haltedAt: now,
         updatedAt: now,
       },
-    });
-  const [status] = await db.select().from(botStatuses).where(eq(botStatuses.id, 1));
+    }));
+  cachedBotStatus = undefined;
+  const status = await getBotStatus(true);
   return status;
 }
 
@@ -174,7 +187,7 @@ export async function setBotHalted(reason: string) {
  */
 export async function clearBotHalted() {
   const now = toSqliteDateTime();
-  await db
+  await withDbTimeout(db
     .insert(botStatuses)
     .values({ id: 1, isHalted: false })
     .onConflictDoUpdate({
@@ -185,7 +198,8 @@ export async function clearBotHalted() {
         haltedAt: null,
         updatedAt: now,
       },
-    });
-  const [status] = await db.select().from(botStatuses).where(eq(botStatuses.id, 1));
+    }));
+  cachedBotStatus = undefined;
+  const status = await getBotStatus(true);
   return status;
 }

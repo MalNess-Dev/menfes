@@ -19,6 +19,20 @@ export function toSqliteDateTime(date = new Date()): string {
   return date.toISOString().slice(0, 19).replace("T", " ");
 }
 
+export async function withDbTimeout<T>(operation: Promise<T>, timeoutMs = 15_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Database operation timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function closeDatabase() {
   client.close();
 }

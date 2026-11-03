@@ -4,7 +4,7 @@ import {
   IgLoginRequiredError,
 } from "instagram-private-api";
 import { eq } from "drizzle-orm";
-import { db, toSqliteDateTime } from "./db";
+import { db, toSqliteDateTime, withDbTimeout } from "./db";
 import { igSessions } from "./schema";
 import sharp from "sharp";
 
@@ -19,6 +19,18 @@ interface WebUploadResult {
   message?: string;
 }
 
+const EXTERNAL_REQUEST_TIMEOUT_MS = 30_000;
+
+async function fetchWithTimeout(input: string, init?: RequestInit): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), EXTERNAL_REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 let cachedIgClient: IgApiClient | null = null;
 
 async function getAuthenticatedClient(): Promise<IgApiClient> {
@@ -30,8 +42,13 @@ async function getAuthenticatedClient(): Promise<IgApiClient> {
   }
   const ig = new IgApiClient();
   ig.state.generateDevice(username);
+  let savedSession: typeof igSessions.$inferSelect | undefined;
   try {
-    const [savedSession] = await db.select().from(igSessions).where(eq(igSessions.id, 1));
+    [savedSession] = await withDbTimeout(db.select().from(igSessions).where(eq(igSessions.id, 1)));
+  } catch (error) {
+    throw new Error(`Gagal membaca sesi Instagram dari database: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
     if (savedSession?.sessionData) {
       await ig.state.deserialize(JSON.parse(savedSession.sessionData));
       await ig.user.info(ig.state.cookieUserId);
@@ -49,13 +66,13 @@ async function getAuthenticatedClient(): Promise<IgApiClient> {
     const serialized = await ig.state.serialize();
     delete (serialized as Record<string, unknown>).constants;
     const now = toSqliteDateTime();
-    await db
+    await withDbTimeout(db
       .insert(igSessions)
       .values({ id: 1, sessionData: JSON.stringify(serialized), updatedAt: now })
       .onConflictDoUpdate({
         target: igSessions.id,
         set: { sessionData: JSON.stringify(serialized), updatedAt: now },
-      });
+      }));
     cachedIgClient = ig;
     return ig;
   } catch (err: unknown) {
@@ -76,7 +93,7 @@ async function getWebAuthContext(): Promise<{ cookieHeader: string; csrfToken: s
 
   // Fetch homepage WITH sessionid so Instagram returns CSRF token for the authenticated session.
   // redirect: "manual" prevents infinite 302 redirect loop (TypeError: fetch failed) when session is expired.
-  const homeRes = await fetch("https://www.instagram.com/", {
+  const homeRes = await fetchWithTimeout("https://www.instagram.com/", {
     redirect: "manual",
     headers: {
       "User-Agent":
@@ -132,7 +149,7 @@ async function uploadPhotoToWeb(
   };
   if (isSidecar) ruploadParams.is_sidecar = "1";
 
-  const res = await fetch(`https://www.instagram.com/rupload_igphoto/${name}`, {
+  const res = await fetchWithTimeout(`https://www.instagram.com/rupload_igphoto/${name}`, {
     method: "POST",
     headers: {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -151,7 +168,7 @@ async function uploadPhotoToWeb(
     body: new Uint8Array(buffer),
   });
   const data = (await res.json()) as { status: string };
-  if (data.status !== "ok") throw new Error(`Gagal upload foto ke rupload_igphoto: ${JSON.stringify(data)}`);
+  if (data.status !== "ok")   throw new Error(`Gagal upload foto ke rupload_igphoto: ${JSON.stringify(data).slice(0, 500)}`);
   return { uploadId, name, width, height };
 }
 
@@ -177,7 +194,7 @@ export async function publishImage(buffer: Buffer, caption: string): Promise<Pub
     form.append("upload_id", uploadId);
     form.append("caption", caption);
     form.append("source_type", "4");
-    const configRes = await fetch("https://www.instagram.com/api/v1/media/configure/", {
+    const configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure/", {
       method: "POST",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -203,7 +220,7 @@ export async function publishImage(buffer: Buffer, caption: string): Promise<Pub
         loginErr.name = "IgLoginRequiredError";
         throw loginErr;
       }
-      throw new Error(`Konfigurasi media gagal: ${configData.message || JSON.stringify(configData)}`);
+      throw new Error(`Konfigurasi media gagal: ${configData.message || JSON.stringify(configData).slice(0, 500)}`);
     }
     const code = configData.media.code;
     const postCode = code ? ` (https://www.instagram.com/p/${code}/)` : "";
@@ -284,7 +301,7 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
       timezone_offset: "0",
     };
 
-    const configRes = await fetch("https://www.instagram.com/api/v1/media/configure_sidecar/", {
+    const configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_sidecar/", {
       method: "POST",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -312,7 +329,7 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
         loginErr.name = "IgLoginRequiredError";
         throw loginErr;
       }
-      throw new Error(`Konfigurasi carousel gagal: ${configData.message || JSON.stringify(configData)}`);
+      throw new Error(`Konfigurasi carousel gagal: ${configData.message || JSON.stringify(configData).slice(0, 500)}`);
     }
 
     const code = configData.media.code;
@@ -474,7 +491,7 @@ export async function publishStory(
       );
     }
 
-    let configRes = await fetch("https://www.instagram.com/api/v1/media/configure_to_story/", {
+    let configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_to_story/", {
       method: "POST",
       headers: {
         "User-Agent":
@@ -503,7 +520,7 @@ export async function publishStory(
         simpleForm.append("configure_mode", "1");
         simpleForm.append("client_shared_at", Date.now().toString());
 
-        configRes = await fetch("https://www.instagram.com/api/v1/media/configure_to_story/", {
+        configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_to_story/", {
           method: "POST",
           headers: {
             "User-Agent":
@@ -535,7 +552,7 @@ export async function publishStory(
         loginErr.name = "IgLoginRequiredError";
         throw loginErr;
       }
-      throw new Error(`Konfigurasi story gagal: ${configData.message || JSON.stringify(configData)}`);
+      throw new Error(`Konfigurasi story gagal: ${configData.message || JSON.stringify(configData).slice(0, 500)}`);
     }
 
     console.log(

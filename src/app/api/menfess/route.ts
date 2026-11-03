@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
-import { db } from "@/lib/db";
+import { db, withDbTimeout } from "@/lib/db";
 import { menfess } from "@/lib/schema";
 import { hashIp, checkSessionAndIpLimit } from "@/lib/ratelimit";
 import { splitMessageIntoSlides } from "@/lib/slides";
@@ -111,6 +111,7 @@ export async function POST(request: NextRequest) {
           {
             method: "POST",
             body: formData,
+            signal: AbortSignal.timeout(10_000),
           }
         );
 
@@ -139,7 +140,7 @@ export async function POST(request: NextRequest) {
       ? template
       : "unj-classic";
 
-    const [newMenfess] = await db
+    const [newMenfess] = await withDbTimeout(db
       .insert(menfess)
       .values({
         recipient: recipient?.trim() || null,
@@ -151,7 +152,7 @@ export async function POST(request: NextRequest) {
         senderDevice: `${deviceType} | template:${selectedTemplate}`,
         senderUserAgent: userAgent.slice(0, 300),
       })
-      .returning();
+      .returning());
 
     if (!newMenfess) {
       throw new Error("Menfess tidak dapat disimpan ke database.");

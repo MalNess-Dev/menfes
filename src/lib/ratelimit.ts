@@ -6,6 +6,7 @@ interface RateLimitRecord {
 }
 
 const rateLimitStore = new Map<string, RateLimitRecord>();
+const MAX_RATE_LIMIT_ENTRIES = 10_000;
 
 const SALT = process.env.RATE_LIMIT_SALT || "menfess-default-salt-key-9283";
 const WINDOW_MS = 10 * 60 * 1000; // 10 minutes window
@@ -38,12 +39,14 @@ export function checkRateLimit(
   const now = Date.now();
   const record = rateLimitStore.get(key);
 
-  // Clean up expired entries periodically (10% chance per call)
-  if (Math.random() < 0.1) {
-    for (const [k, val] of rateLimitStore.entries()) {
-      if (now > val.resetAt) {
-        rateLimitStore.delete(k);
-      }
+  for (const [k, val] of rateLimitStore.entries()) {
+    if (now > val.resetAt) rateLimitStore.delete(k);
+  }
+
+  if (!rateLimitStore.has(key) && rateLimitStore.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldestKey = rateLimitStore.keys().next().value;
+    if (oldestKey) {
+      rateLimitStore.delete(oldestKey);
     }
   }
 

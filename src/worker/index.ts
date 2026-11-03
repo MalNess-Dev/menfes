@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 // Load .env.local first, then fallback to .env
 dotenv.config({ path: path.resolve(process.cwd(), ".env.local") });
 dotenv.config({ path: path.resolve(process.cwd(), ".env") });
-import { db, toSqliteDateTime } from "../lib/db";
+import { db, closeDatabase, toSqliteDateTime, withDbTimeout } from "../lib/db";
 import { menfess } from "../lib/schema";
 import {
   recoverHangingJobs,
@@ -16,6 +16,7 @@ import {
   isBotPaused,
   getRandomDelayMs,
   getBotStatus,
+  seedBotStatus,
   setBotHalted,
 } from "../lib/queue";
 import { renderAllSlides, createStoryImageFromSlide } from "../lib/template";
@@ -29,6 +30,10 @@ import {
 } from "../lib/instagram";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const formatError = (error: unknown) => {
+  const err = error instanceof Error ? error : new Error(String(error));
+  return `${err.name}: ${err.message.slice(0, 300)}`;
+};
 
 /**
  * Menjalankan server web sederhana untuk Render & UptimeRobot.
@@ -65,11 +70,34 @@ function startWebServer() {
     console.log(`🌐 [Web Server] Server aktif di port ${PORT} (0.0.0.0:${PORT})`);
     console.log(`   Endpoint UptimeRobot / Render: GET / atau GET /health`);
   });
+  return server;
 }
 
 async function runWorker() {
   // 1. Jalankan server web terlebih dahulu agar port langsung terbuka bagi Render
-  startWebServer();
+  const server = startWebServer();
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Worker] Menerima ${signal}; menutup worker dengan bersih...`);
+    server.close();
+    await closeDatabase();
+    process.exit(0);
+  };
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  process.once("SIGINT", () => void shutdown("SIGINT"));
+  process.on("unhandledRejection", (reason) => {
+    console.error("[Worker] Unhandled rejection:", formatError(reason));
+    void shutdown("unhandledRejection");
+  });
+  let activeJobId: number | null = null;
+  const memoryTimer = setInterval(() => {
+    const memory = process.memoryUsage();
+    console.log(
+      `[Worker] Memory heap=${Math.round(memory.heapUsed / 1024 / 1024)}MB rss=${Math.round(memory.rss / 1024 / 1024)}MB activeQueueItems=${activeJobId ? 1 : 0}`
+    );
+  }, 60_000);
 
   console.log("==================================================================");
   console.log("🚀 Simple IG Menfess Worker Started");
@@ -89,13 +117,16 @@ async function runWorker() {
 
   // 1. Recover any jobs stuck in 'processing' from a previous crash/restart
   try {
+    await seedBotStatus();
     await recoverHangingJobs();
   } catch (err) {
-    console.error("Error during startup hang recovery:", err);
+    console.error("[Worker] Startup database error:", formatError(err));
   }
 
   // Continuous worker loop
+  let errorBackoffMs = 5_000;
   while (true) {
+    if (shuttingDown) break;
     const config = getQueueConfig();
 
     // Check if worker was halted due to checkpoint or login failure
@@ -112,7 +143,10 @@ async function runWorker() {
         continue;
       }
     } catch (err) {
-      console.error("[Worker] Error checking bot status:", err);
+      console.error("[Worker] Error checking bot status:", formatError(err));
+      await sleep(errorBackoffMs);
+      errorBackoffMs = Math.min(60_000, errorBackoffMs * 2);
+      continue;
     }
 
     // Check if worker is paused via BOT_PAUSED env flag
@@ -133,7 +167,10 @@ async function runWorker() {
         continue;
       }
     } catch (err) {
-      console.error("[Worker] Error checking daily post count:", err);
+      console.error("[Worker] Error checking daily post count:", formatError(err));
+      await sleep(errorBackoffMs);
+      errorBackoffMs = Math.min(60_000, errorBackoffMs * 2);
+      continue;
     }
 
     // Check if Instagram credentials exist before picking jobs
@@ -155,8 +192,9 @@ async function runWorker() {
     try {
       job = await getNextPendingMenfess();
     } catch (err) {
-      console.error("[Worker] Database query error:", err);
-      await sleep(10000);
+      console.error("[Worker] Database query error:", formatError(err));
+      await sleep(errorBackoffMs);
+      errorBackoffMs = Math.min(60_000, errorBackoffMs * 2);
       continue;
     }
 
@@ -170,15 +208,18 @@ async function runWorker() {
 
     // Lock job into 'processing'
     try {
-      await db.update(menfess).set({ status: "processing" }).where(eq(menfess.id, job.id));
+      await withDbTimeout(db.update(menfess).set({ status: "processing" }).where(eq(menfess.id, job.id)));
     } catch (err) {
-      console.error(`[Worker] Gagal mengupdate status ke processing untuk #${job.id}:`, err);
-      await sleep(5000);
+      console.error(`[Worker] Gagal mengupdate status ke processing untuk #${job.id}:`, formatError(err));
+      await sleep(errorBackoffMs);
+      errorBackoffMs = Math.min(60_000, errorBackoffMs * 2);
       continue;
     }
+    activeJobId = job.id;
 
     let isCheckpointError = false;
     let haltMessage = "";
+    let slideBuffers: Buffer[] = [];
 
     try {
       // 1. Generate JPEG buffers for slides according to chosen template
@@ -191,7 +232,7 @@ async function runWorker() {
       }
 
       console.log(`[Worker] Membuat gambar template (${templateStyle}) untuk Menfess #${job.id}...`);
-      const slideBuffers = await renderAllSlides(job.recipient, job.sender, job.message, templateStyle);
+      slideBuffers = await renderAllSlides(job.recipient, job.sender, job.message, templateStyle);
       const totalSlides = slideBuffers.length;
       console.log(`[Worker] Berhasil merender ${totalSlides} slide (${templateStyle}) untuk Menfess #${job.id}.`);
 
@@ -211,7 +252,7 @@ async function runWorker() {
       const postCode = pubResult.code;
 
       // 4. Update status to 'published'
-      await db
+      await withDbTimeout(db
         .update(menfess)
         .set({
           status: "published",
@@ -220,7 +261,7 @@ async function runWorker() {
           publishedAt: toSqliteDateTime(),
           errorMessage: null,
         })
-        .where(eq(menfess.id, job.id));
+        .where(eq(menfess.id, job.id)));
 
       const postUrlDisplay = postCode ? ` (https://www.instagram.com/p/${postCode}/)` : "";
       console.log(`✅ [Worker] Menfess #${job.id} BERHASIL diposting ke Feed! Media ID: ${mediaId}${postUrlDisplay}`);
@@ -236,9 +277,10 @@ async function runWorker() {
         let lastStoryError: Error | null = null;
 
         for (let attempt = 1; attempt <= 2 && !storyUploaded; attempt++) {
+          let storyBuffer: Buffer | undefined;
           try {
             console.log(`[Worker] [Percobaan ${attempt}] Menyiapkan gambar Story (SG) untuk Menfess #${job.id}...`);
-            const storyBuffer = await createStoryImageFromSlide(slideBuffers[0], {
+            storyBuffer = await createStoryImageFromSlide(slideBuffers[0], {
               menfessId: job.id,
               recipient: job.recipient,
               sender: job.sender,
@@ -257,12 +299,13 @@ async function runWorker() {
           } catch (storyError: unknown) {
             lastStoryError = storyError as Error;
             console.warn(
-              `⚠️ [Worker] [Percobaan ${attempt}] Gagal mengunggah ke Story untuk #${job.id}:`,
-              lastStoryError.message
+              `⚠️ [Worker] [Percobaan ${attempt}] Gagal mengunggah ke Story untuk #${job.id}: ${formatError(lastStoryError)}`
             );
             if (attempt < 2) {
               await new Promise((r) => setTimeout(r, 2000));
             }
+          } finally {
+            storyBuffer = undefined;
           }
         }
 
@@ -272,7 +315,7 @@ async function runWorker() {
       }
     } catch (error: unknown) {
       const err = error as Error;
-      console.error(`❌ [Worker] Gagal memposting Menfess #${job.id}:`, err.message);
+      console.error(`❌ [Worker] Gagal memposting Menfess #${job.id}: ${formatError(err)}`);
 
       // Check for Checkpoint or Login Required
       if (
@@ -284,7 +327,7 @@ async function runWorker() {
         err.message?.toLowerCase().includes("login_required")
       ) {
         isCheckpointError = true;
-        haltMessage = `Instagram Checkpoint / Login Gagal: ${err.message}`;
+        haltMessage = `Instagram Checkpoint / Login Gagal: ${err.message.slice(0, 300)}`;
 
         // Save halt state to database so admin status can display it
         await setBotHalted(haltMessage);
@@ -301,19 +344,23 @@ async function runWorker() {
       const nextRetry = job.retryCount + 1;
       const willFailPermanently = nextRetry >= 3 || isCheckpointError;
 
-      await db
+      await withDbTimeout(db
         .update(menfess)
         .set({
           retryCount: nextRetry,
           status: willFailPermanently ? "failed" : "pending",
-          errorMessage: isCheckpointError ? haltMessage : err.message || "Error saat pemrosesan",
+          errorMessage: isCheckpointError ? haltMessage : (err.message || "Error saat pemrosesan").slice(0, 500),
         })
-        .where(eq(menfess.id, job.id));
+        .where(eq(menfess.id, job.id)));
 
       if (isCheckpointError) {
-        process.exit(1);
+        await shutdown("Instagram checkpoint/login failure");
       }
     }
+
+    slideBuffers.length = 0;
+    activeJobId = null;
+    errorBackoffMs = 5_000;
 
     // Wait random delay between posts (5 to 15 minutes by default)
     const delayMs = getRandomDelayMs(config.minDelaySeconds, config.maxDelaySeconds);
@@ -321,10 +368,11 @@ async function runWorker() {
     console.log(`[Worker] Menunggu jeda aman ${delayMin} menit sebelum postingan berikutnya...`);
     await sleep(delayMs);
   }
+  clearInterval(memoryTimer);
 }
 
 // Start worker
 runWorker().catch((err) => {
-  console.error("Fatal worker error:", err);
+  console.error("Fatal worker error:", formatError(err));
   process.exit(1);
 });
