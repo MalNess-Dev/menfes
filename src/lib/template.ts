@@ -5,6 +5,10 @@ import fs from "fs";
 import path from "path";
 import React from "react";
 
+// Minimize libvips native memory cache & thread pool for low-memory environments
+sharp.cache(false);
+sharp.concurrency(1);
+
 import { splitMessageIntoSlides, CHARS_PER_SLIDE, MAX_SLIDES } from "./slides";
 
 export { splitMessageIntoSlides, CHARS_PER_SLIDE, MAX_SLIDES };

@@ -1,4 +1,4 @@
-import { and, asc, count, eq, gte, lt, lte } from "drizzle-orm";
+import { and, asc, count, eq, gte, lte } from "drizzle-orm";
 import { db, toSqliteDateTime, withDbTimeout } from "./db";
 import { botStatuses, menfess } from "./schema";
 
@@ -47,19 +47,16 @@ export function getStartOfTodayWib(): Date {
 }
 
 /**
- * Recovers messages stuck in 'processing' for more than 10 minutes (e.g. after crash/restart)
- * as specified in Section 6 of PRD.
+ * Recovers messages stuck in 'processing' upon worker startup/restart.
  */
 export async function recoverHangingJobs(): Promise<number> {
-  const tenMinutesAgo = toSqliteDateTime(new Date(Date.now() - 10 * 60 * 1000));
-
   const stuckJobs = await withDbTimeout(db
     .update(menfess)
     .set({
       status: "pending",
       errorMessage: "Recovered from hanging processing state upon restart.",
     })
-    .where(and(eq(menfess.status, "processing"), lt(menfess.createdAt, tenMinutesAgo)))
+    .where(eq(menfess.status, "processing"))
     .returning({ id: menfess.id }));
 
   if (stuckJobs.length > 0) {

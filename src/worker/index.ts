@@ -266,9 +266,13 @@ async function runWorker() {
       const postUrlDisplay = postCode ? ` (https://www.instagram.com/p/${postCode}/)` : "";
       console.log(`✅ [Worker] Menfess #${job.id} BERHASIL diposting ke Feed! Media ID: ${mediaId}${postUrlDisplay}`);
 
+      // Release extra slide buffers early so V8 can GC before story generation / sleep
+      const firstSlideBuffer = slideBuffers[0];
+      slideBuffers.length = 0;
+
       // 5. Otomatis upload ke Instagram Story (SG) berformat reshare postingan yang langsung terhubung ke postingan
       const autoStory = process.env.AUTO_POST_STORY !== "false";
-      if (autoStory) {
+      if (autoStory && firstSlideBuffer) {
         // Berikan jeda 4 detik agar Instagram menyelesaikan replikasi database CDN media feed baru
         console.log(`[Worker] Menunggu 4 detik agar media feed #${job.id} terindeks sepenuhnya di CDN Instagram...`);
         await new Promise((r) => setTimeout(r, 4000));
@@ -280,7 +284,7 @@ async function runWorker() {
           let storyBuffer: Buffer | undefined;
           try {
             console.log(`[Worker] [Percobaan ${attempt}] Menyiapkan gambar Story (SG) untuk Menfess #${job.id}...`);
-            storyBuffer = await createStoryImageFromSlide(slideBuffers[0], {
+            storyBuffer = await createStoryImageFromSlide(firstSlideBuffer, {
               menfessId: job.id,
               recipient: job.recipient,
               sender: job.sender,
@@ -356,13 +360,19 @@ async function runWorker() {
       if (isCheckpointError) {
         await shutdown("Instagram checkpoint/login failure");
       }
+
+      // Brief backoff after a failed attempt instead of waiting the full post interval
+      slideBuffers.length = 0;
+      activeJobId = null;
+      await sleep(15000);
+      continue;
     }
 
     slideBuffers.length = 0;
     activeJobId = null;
     errorBackoffMs = 5_000;
 
-    // Wait random delay between posts (5 to 15 minutes by default)
+    // Wait random delay between successful posts (5 to 15 minutes by default)
     const delayMs = getRandomDelayMs(config.minDelaySeconds, config.maxDelaySeconds);
     const delayMin = (delayMs / 60000).toFixed(1);
     console.log(`[Worker] Menunggu jeda aman ${delayMin} menit sebelum postingan berikutnya...`);

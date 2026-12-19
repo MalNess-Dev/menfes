@@ -129,6 +129,58 @@ async function getWebAuthContext(): Promise<{ cookieHeader: string; csrfToken: s
   return { cookieHeader, csrfToken: resolvedCsrf, userId };
 }
 
+async function parseIgWebJsonResponse<T>(res: Response, context: string): Promise<T> {
+  const location = res.headers.get("location") || "";
+  const finalUrl = res.url || "";
+  const redirectTarget = `${location} ${finalUrl}`.toLowerCase();
+
+  if (redirectTarget.includes("challenge") || redirectTarget.includes("checkpoint")) {
+    const checkpointErr = new Error(
+      `Instagram meminta verifikasi keamanan (challenge/checkpoint) saat ${context}.`
+    );
+    checkpointErr.name = "IgCheckpointError";
+    throw checkpointErr;
+  }
+
+  if (redirectTarget.includes("accounts/login")) {
+    const loginErr = new Error(
+      `IG_SESSIONID di file .env sudah kadaluarsa atau tidak valid (redirect ke login saat ${context}). Silakan login ulang di browser dan perbarui IG_SESSIONID.`
+    );
+    loginErr.name = "IgLoginRequiredError";
+    throw loginErr;
+  }
+
+  const rawText = await res.text();
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    const lower = rawText.toLowerCase();
+    if (lower.includes("checkpoint") || lower.includes("challenge")) {
+      const checkpointErr = new Error(
+        `Instagram meminta verifikasi keamanan (HTTP ${res.status}) saat ${context}.`
+      );
+      checkpointErr.name = "IgCheckpointError";
+      throw checkpointErr;
+    }
+    if (
+      res.status === 401 ||
+      res.status === 403 ||
+      lower.includes("accounts/login") ||
+      lower.includes("<!doctype") ||
+      lower.includes("<html")
+    ) {
+      const loginErr = new Error(
+        `Instagram mengembalikan halaman HTML (HTTP ${res.status}) saat ${context}, kemungkinan IG_SESSIONID sudah kadaluarsa atau diblokir sementara. Silakan perbarui IG_SESSIONID di .env.`
+      );
+      loginErr.name = "IgLoginRequiredError";
+      throw loginErr;
+    }
+    throw new Error(
+      `${context} gagal (HTTP ${res.status}): respons bukan JSON (${rawText.slice(0, 120)})`
+    );
+  }
+}
+
 async function uploadPhotoToWeb(
   buffer: Buffer,
   authContext: { cookieHeader: string; csrfToken: string },
@@ -151,9 +203,11 @@ async function uploadPhotoToWeb(
 
   const res = await fetchWithTimeout(`https://www.instagram.com/rupload_igphoto/${name}`, {
     method: "POST",
+    redirect: "manual",
     headers: {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
       Cookie: authContext.cookieHeader,
+      "X-CSRFToken": authContext.csrfToken,
       "X-Entity-Type": "image/jpeg",
       Offset: "0",
       "X-Entity-Name": name,
@@ -167,8 +221,8 @@ async function uploadPhotoToWeb(
     },
     body: new Uint8Array(buffer),
   });
-  const data = (await res.json()) as { status: string };
-  if (data.status !== "ok")   throw new Error(`Gagal upload foto ke rupload_igphoto: ${JSON.stringify(data).slice(0, 500)}`);
+  const data = await parseIgWebJsonResponse<{ status: string }>(res, "rupload_igphoto");
+  if (data.status !== "ok") throw new Error(`Gagal upload foto ke rupload_igphoto: ${JSON.stringify(data).slice(0, 500)}`);
   return { uploadId, name, width, height };
 }
 
@@ -196,6 +250,7 @@ export async function publishImage(buffer: Buffer, caption: string): Promise<Pub
     form.append("source_type", "4");
     const configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure/", {
       method: "POST",
+      redirect: "manual",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Cookie: auth.cookieHeader,
@@ -208,7 +263,7 @@ export async function publishImage(buffer: Buffer, caption: string): Promise<Pub
       },
       body: form.toString(),
     });
-    const configData = (await configRes.json()) as WebUploadResult;
+    const configData = await parseIgWebJsonResponse<WebUploadResult>(configRes, "media/configure");
     if (configData.status !== "ok" || !configData.media) {
       if (configData.message?.includes("checkpoint_required")) {
         const checkpointErr = new Error("Instagram checkpoint_required terdeteksi.");
@@ -257,10 +312,7 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
 
     for (let i = 0; i < buffers.length; i++) {
       console.log(`[Instagram Web] Mengupload slide ${i + 1}/${buffers.length}...`);
-      const meta = await sharp(buffers[i]).metadata();
-      const width = meta.width ?? 1080;
-      const height = meta.height ?? 1080;
-      const { uploadId } = await uploadPhotoToWeb(buffers[i], auth, true);
+      const { uploadId, width, height } = await uploadPhotoToWeb(buffers[i], auth, true);
       uploadedChildren.push({ uploadId, width, height });
 
       if (i < buffers.length - 1) {
@@ -303,6 +355,7 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
 
     const configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_sidecar/", {
       method: "POST",
+      redirect: "manual",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Cookie: auth.cookieHeader,
@@ -316,7 +369,10 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
       body: JSON.stringify(payload),
     });
 
-    const configData = (await configRes.json()) as WebUploadResult;
+    const configData = await parseIgWebJsonResponse<WebUploadResult>(
+      configRes,
+      "media/configure_sidecar"
+    );
 
     if (configData.status !== "ok" || !configData.media) {
       if (configData.message?.includes("checkpoint_required")) {
@@ -493,6 +549,7 @@ export async function publishStory(
 
     let configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_to_story/", {
       method: "POST",
+      redirect: "manual",
       headers: {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -507,7 +564,10 @@ export async function publishStory(
       body: form.toString(),
     });
 
-    let configData = (await configRes.json()) as WebUploadResult;
+    let configData = await parseIgWebJsonResponse<WebUploadResult>(
+      configRes,
+      "media/configure_to_story"
+    );
 
     // Fallback: If configure with stickers was rejected, re-upload fresh photo buffer and configure cleanly
     if ((configData.status !== "ok" || !configData.media) && (cleanMediaId || postUrl)) {
@@ -522,6 +582,7 @@ export async function publishStory(
 
         configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_to_story/", {
           method: "POST",
+          redirect: "manual",
           headers: {
             "User-Agent":
               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -535,7 +596,10 @@ export async function publishStory(
           },
           body: simpleForm.toString(),
         });
-        configData = (await configRes.json()) as WebUploadResult;
+        configData = await parseIgWebJsonResponse<WebUploadResult>(
+          configRes,
+          "media/configure_to_story (fallback)"
+        );
       } catch (retryErr) {
         console.warn("[Instagram Web] Percobaan fallback upload story gagal:", retryErr);
       }
