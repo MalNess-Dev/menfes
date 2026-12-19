@@ -59,7 +59,6 @@ export async function generateSlideSvg(options: RenderSlideOptions): Promise<str
   const { recipient, sender, messageText, slideIndex, totalSlides, templateStyle = "unj-classic" } = options;
   const fontData = getFontBuffer();
 
-  const isFirstSlide = slideIndex === 1;
   const cleanTo = cleanTextForSatori(recipient?.trim() || "") || "Anyone @ UNJ";
   const cleanFrom = cleanTextForSatori(sender?.trim() || "") || "Secret Admirer";
   const cleanMsg = cleanTextForSatori(messageText) || messageText;
@@ -1436,8 +1435,9 @@ export interface StoryRenderOptions {
  */
 export async function createStoryImageFromSlide(
   slide1Buffer: Buffer,
-  options?: StoryRenderOptions
+  _options?: StoryRenderOptions
 ): Promise<Buffer> {
+  void _options;
   const fontData = getFontBuffer();
   const base64Slide = `data:image/jpeg;base64,${slide1Buffer.toString("base64")}`;
 

@@ -1,8 +1,4 @@
-import {
-  IgApiClient,
-  IgCheckpointError,
-  IgLoginRequiredError,
-} from "instagram-private-api";
+import type { IgApiClient } from "instagram-private-api";
 import { eq } from "drizzle-orm";
 import { db, toSqliteDateTime, withDbTimeout } from "./db";
 import { igSessions } from "./schema";
@@ -10,6 +6,20 @@ import sharp from "sharp";
 import { getPublicBaseUrl, registerTempMedia, unregisterTempMedia } from "./mediaHost";
 
 const GRAPH_API_BASE = "https://graph.facebook.com/v27.0";
+
+export class IgCheckpointError extends Error {
+  constructor(message = "Instagram checkpoint required.") {
+    super(message);
+    this.name = "IgCheckpointError";
+  }
+}
+
+export class IgLoginRequiredError extends Error {
+  constructor(message = "Instagram login required.") {
+    super(message);
+    this.name = "IgLoginRequiredError";
+  }
+}
 
 export function isGraphConfigured(): boolean {
   return Boolean(
@@ -104,8 +114,6 @@ async function getGraphMediaShortcode(mediaId: string, accessToken: string): Pro
   }
 }
 
-export { IgCheckpointError, IgLoginRequiredError };
-
 export class IgFeedbackRequiredError extends Error {
   constructor(message: string) {
     super(message);
@@ -190,8 +198,9 @@ async function getAuthenticatedClient(): Promise<IgApiClient> {
   const username = process.env.IG_USERNAME?.trim();
   const password = process.env.IG_PASSWORD?.trim();
   if (!username || !password) {
-    throw new Error("Kredensial Instagram tidak ditemukan. Harap isi IG_USERNAME & IG_PASSWORD atau IG_SESSIONID di file .env.");
+    throw new Error("Kredensial Instagram tidak ditemukan. Harap isi IG_GRAPH_* atau IG_USERNAME & IG_PASSWORD atau IG_SESSIONID di file .env.");
   }
+  const { IgApiClient } = await import("instagram-private-api");
   const ig = new IgApiClient();
   ig.state.generateDevice(username);
   let savedSession: typeof igSessions.$inferSelect | undefined;
@@ -477,6 +486,7 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
           access_token: accessToken,
         });
         await waitForGraphContainer(child.id, accessToken);
+        unregisterTempMedia([temps[i].token]);
         childIds.push(child.id);
       }
 
@@ -839,7 +849,9 @@ export async function publishStory(
     storyOptions.story_sticker_ids = stickerIds.join(",");
   }
 
-  const result = await ig.publish.story(storyOptions as any);
+  const result = await ig.publish.story(
+    storyOptions as unknown as Parameters<IgApiClient["publish"]["story"]>[0]
+  );
   const mediaId = (result?.media?.id || result?.id || "story_ok").toString();
   console.log(
     `[Instagram App API] Berhasil memposting ke Story (SG): ${mediaId}${

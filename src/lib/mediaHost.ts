@@ -70,3 +70,7 @@ export function unregisterTempMedia(tokens: string[]) {
     tempMediaStore.delete(token);
   }
 }
+
+export function clearAllTempMedia() {
+  tempMediaStore.clear();
+}

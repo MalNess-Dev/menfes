@@ -30,7 +30,7 @@ import {
   IgFeedbackRequiredError,
   isGraphConfigured,
 } from "../lib/instagram";
-import { getPublicBaseUrl, getTempMedia } from "../lib/mediaHost";
+import { clearAllTempMedia, getPublicBaseUrl, getTempMedia } from "../lib/mediaHost";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const formatError = (error: unknown) => {
@@ -102,6 +102,7 @@ async function runWorker() {
     if (shuttingDown) return;
     shuttingDown = true;
     clearInterval(memoryTimer);
+    clearAllTempMedia();
     console.log(`[Worker] Menerima ${signal}; menutup worker dengan bersih...`);
     server.close();
     await closeDatabase();
