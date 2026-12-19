@@ -28,7 +28,9 @@ import {
   IgCheckpointError,
   IgLoginRequiredError,
   IgFeedbackRequiredError,
+  isGraphConfigured,
 } from "../lib/instagram";
+import { getPublicBaseUrl, getTempMedia } from "../lib/mediaHost";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const formatError = (error: unknown) => {
@@ -61,6 +63,24 @@ function startWebServer() {
           botPaused: isBotPaused(),
         })
       );
+      return;
+    }
+    if (url.startsWith("/media/") && url.endsWith(".jpg")) {
+      const token = url.slice("/media/".length, -".jpg".length);
+      if (/^[a-f0-9]{32}$/.test(token)) {
+        const mediaBuffer = getTempMedia(token);
+        if (mediaBuffer) {
+          res.writeHead(200, {
+            "Content-Type": "image/jpeg",
+            "Content-Length": mediaBuffer.length.toString(),
+            "Cache-Control": "no-store",
+          });
+          res.end(mediaBuffer);
+          return;
+        }
+      }
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Media Not Found or Expired");
       return;
     }
     res.writeHead(404, { "Content-Type": "text/plain" });
@@ -117,13 +137,19 @@ async function runWorker() {
   const igUser = process.env.IG_USERNAME?.trim() || "";
   const igPass = process.env.IG_PASSWORD?.trim() || "";
   const igSid = process.env.IG_SESSIONID?.trim() || "";
+  const igGraphUserId = process.env.IG_GRAPH_USER_ID?.trim() || "";
+  const igGraphToken = process.env.IG_GRAPH_ACCESS_TOKEN?.trim() || "";
+  const publicBaseUrl = getPublicBaseUrl();
   const isMock = process.env.IG_DEV_MOCK === "true";
 
   console.log("📋 Pengecekan Kredensial Instagram (.env / .env.local):");
-  console.log(`   • IG_USERNAME  : ${igUser ? "@" + igUser : "(KOSONG - Belum Disimpan / Belum Diisi)"}`);
-  console.log(`   • IG_PASSWORD  : ${igPass ? "****** (" + igPass.length + " karakter)" : "(KOSONG - Belum Disimpan / Belum Diisi)"}`);
-  console.log(`   • IG_SESSIONID : ${igSid ? igSid.slice(0, 10) + "..." : "(KOSONG - Opsional)"}`);
-  console.log(`   • IG_DEV_MOCK  : ${isMock ? "AKTIF (Mode Simulasi)" : "TIDAK AKTIF"}`);
+  console.log(`   • IG_GRAPH_USER_ID      : ${igGraphUserId || "(KOSONG)"}`);
+  console.log(`   • IG_GRAPH_ACCESS_TOKEN : ${igGraphToken ? "SET (" + igGraphToken.length + " karakter)" : "(KOSONG)"}`);
+  console.log(`   • PUBLIC_BASE_URL       : ${publicBaseUrl || "(KOSONG - di Render otomatis pakai RENDER_EXTERNAL_URL)"}`);
+  console.log(`   • IG_USERNAME           : ${igUser ? "@" + igUser : "(KOSONG)"}`);
+  console.log(`   • IG_PASSWORD           : ${igPass ? "****** (" + igPass.length + " karakter)" : "(KOSONG)"}`);
+  console.log(`   • IG_SESSIONID          : ${igSid ? igSid.slice(0, 10) + "..." : "(KOSONG)"}`);
+  console.log(`   • IG_DEV_MOCK           : ${isMock ? "AKTIF (Mode Simulasi)" : "TIDAK AKTIF"}`);
   console.log("------------------------------------------------------------------");
 
   // 1. Recover any jobs stuck in 'processing' from a previous crash/restart
@@ -207,6 +233,7 @@ async function runWorker() {
 
     // Check if Instagram credentials exist before picking jobs
     const hasCreds =
+      isGraphConfigured() ||
       Boolean(process.env.IG_SESSIONID?.trim()) ||
       Boolean(process.env.IG_USERNAME?.trim() && process.env.IG_PASSWORD?.trim()) ||
       process.env.IG_DEV_MOCK === "true";

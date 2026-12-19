@@ -7,6 +7,102 @@ import { eq } from "drizzle-orm";
 import { db, toSqliteDateTime, withDbTimeout } from "./db";
 import { igSessions } from "./schema";
 import sharp from "sharp";
+import { getPublicBaseUrl, registerTempMedia, unregisterTempMedia } from "./mediaHost";
+
+const GRAPH_API_BASE = "https://graph.facebook.com/v27.0";
+
+export function isGraphConfigured(): boolean {
+  return Boolean(
+    process.env.IG_GRAPH_USER_ID?.trim() &&
+      process.env.IG_GRAPH_ACCESS_TOKEN?.trim() &&
+      getPublicBaseUrl()
+  );
+}
+
+interface GraphErrorPayload {
+  error?: {
+    message?: string;
+    type?: string;
+    code?: number;
+    error_subcode?: number;
+  };
+}
+
+function throwIfGraphError(data: GraphErrorPayload, context: string) {
+  if (!data.error) return;
+  const code = data.error.code;
+  const msg = data.error.message || JSON.stringify(data.error);
+  if (code === 190) {
+    const err = new Error(`Instagram Graph API token tidak valid/kadaluarsa (${msg}) saat ${context}.`);
+    err.name = "IgLoginRequiredError";
+    throw err;
+  }
+  if (code === 4 || code === 17 || code === 32 || code === 368) {
+    throw new IgFeedbackRequiredError(`Instagram Graph API rate limit/pembatasan (${msg}) saat ${context}.`);
+  }
+  throw new Error(`Graph API ${context} gagal (code=${code ?? "?"}): ${msg}`);
+}
+
+async function graphRequest<T>(
+  method: "GET" | "POST",
+  endpoint: string,
+  params: Record<string, string>
+): Promise<T> {
+  const url =
+    method === "GET"
+      ? `${GRAPH_API_BASE}${endpoint}?${new URLSearchParams(params).toString()}`
+      : `${GRAPH_API_BASE}${endpoint}`;
+
+  const res = await fetchWithTimeout(
+    url,
+    method === "GET"
+      ? { method: "GET" }
+      : {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams(params).toString(),
+        }
+  );
+
+  const data = (await res.json()) as T & GraphErrorPayload;
+  throwIfGraphError(data, endpoint);
+  return data;
+}
+
+async function waitForGraphContainer(containerId: string, accessToken: string): Promise<void> {
+  for (let i = 0; i < 30; i++) {
+    const status = await graphRequest<{ status_code?: string; status?: string }>(
+      "GET",
+      `/${containerId}`,
+      {
+        fields: "status_code,status",
+        access_token: accessToken,
+      }
+    );
+    if (status.status_code === "FINISHED" || status.status_code === "PUBLISHED") {
+      return;
+    }
+    if (status.status_code === "ERROR" || status.status_code === "EXPIRED") {
+      throw new Error(
+        `Graph API media container ${containerId} gagal (${status.status_code}): ${status.status || "-"}`
+      );
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  throw new Error(`Graph API timeout menunggu container ${containerId} siap.`);
+}
+
+async function getGraphMediaShortcode(mediaId: string, accessToken: string): Promise<string | undefined> {
+  try {
+    const res = await graphRequest<{ shortcode?: string }>("GET", `/${mediaId}`, {
+      fields: "shortcode",
+      access_token: accessToken,
+    });
+    return res.shortcode;
+  } catch {
+    return undefined;
+  }
+}
 
 export { IgCheckpointError, IgLoginRequiredError };
 
@@ -306,6 +402,29 @@ export async function publishImage(buffer: Buffer, caption: string): Promise<Pub
     console.log("[Instagram MOCK] Mode simulasi aktif. Menfess berhasil disimulasikan.");
     return { mediaId: `mock_media_${Date.now()}`, code: "mock_code" };
   }
+  if (isGraphConfigured()) {
+    const igUserId = process.env.IG_GRAPH_USER_ID!.trim();
+    const accessToken = process.env.IG_GRAPH_ACCESS_TOKEN!.trim();
+    const temp = registerTempMedia(buffer);
+    try {
+      const container = await graphRequest<{ id: string }>("POST", `/${igUserId}/media`, {
+        image_url: temp.url,
+        caption,
+        access_token: accessToken,
+      });
+      await waitForGraphContainer(container.id, accessToken);
+      const published = await graphRequest<{ id: string }>("POST", `/${igUserId}/media_publish`, {
+        creation_id: container.id,
+        access_token: accessToken,
+      });
+      const code = await getGraphMediaShortcode(published.id, accessToken);
+      const postCode = code ? ` (https://www.instagram.com/p/${code}/)` : "";
+      console.log(`[Instagram Graph API] Berhasil memposting ke feed: ${published.id}${postCode}`);
+      return { mediaId: published.id, code };
+    } finally {
+      unregisterTempMedia([temp.token]);
+    }
+  }
   if (process.env.IG_SESSIONID?.trim()) {
     const auth = await getWebAuthContext();
     const { uploadId } = await uploadPhotoToWeb(buffer, auth, false);
@@ -342,6 +461,45 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
   if (process.env.IG_DEV_MOCK === "true") {
     console.log(`[Instagram MOCK] Mode simulasi aktif. Album (${buffers.length} slide) berhasil disimulasikan.`);
     return { mediaId: `mock_album_${Date.now()}`, code: "mock_code" };
+  }
+
+  if (isGraphConfigured()) {
+    const igUserId = process.env.IG_GRAPH_USER_ID!.trim();
+    const accessToken = process.env.IG_GRAPH_ACCESS_TOKEN!.trim();
+    const temps = buffers.map((buf) => registerTempMedia(buf));
+    try {
+      const childIds: string[] = [];
+      for (let i = 0; i < temps.length; i++) {
+        console.log(`[Instagram Graph API] Membuat container slide ${i + 1}/${temps.length}...`);
+        const child = await graphRequest<{ id: string }>("POST", `/${igUserId}/media`, {
+          image_url: temps[i].url,
+          is_carousel_item: "true",
+          access_token: accessToken,
+        });
+        await waitForGraphContainer(child.id, accessToken);
+        childIds.push(child.id);
+      }
+
+      console.log(`[Instagram Graph API] Mengkonfigurasi carousel (${childIds.length} slide)...`);
+      const carousel = await graphRequest<{ id: string }>("POST", `/${igUserId}/media`, {
+        media_type: "CAROUSEL",
+        children: childIds.join(","),
+        caption,
+        access_token: accessToken,
+      });
+      await waitForGraphContainer(carousel.id, accessToken);
+
+      const published = await graphRequest<{ id: string }>("POST", `/${igUserId}/media_publish`, {
+        creation_id: carousel.id,
+        access_token: accessToken,
+      });
+      const code = await getGraphMediaShortcode(published.id, accessToken);
+      const postCode = code ? ` (https://www.instagram.com/p/${code}/)` : "";
+      console.log(`[Instagram Graph API] Berhasil memposting carousel (${buffers.length} slide): ${published.id}${postCode}`);
+      return { mediaId: published.id, code };
+    } finally {
+      unregisterTempMedia(temps.map((t) => t.token));
+    }
   }
 
   // 1. Web session path (proven working via JSON payload on configure_sidecar)
@@ -523,6 +681,29 @@ export async function publishStory(
   const cleanMediaId = feedMediaId ? feedMediaId.split("_")[0] : undefined;
   const shortcode = postCode || (cleanMediaId ? numericIdToShortcode(cleanMediaId) : undefined);
   const postUrl = shortcode ? `https://www.instagram.com/p/${shortcode}/` : undefined;
+
+  // 0. Official Instagram Graph API path
+  if (isGraphConfigured()) {
+    const igUserId = process.env.IG_GRAPH_USER_ID!.trim();
+    const accessToken = process.env.IG_GRAPH_ACCESS_TOKEN!.trim();
+    const temp = registerTempMedia(buffer);
+    try {
+      const container = await graphRequest<{ id: string }>("POST", `/${igUserId}/media`, {
+        image_url: temp.url,
+        media_type: "STORIES",
+        access_token: accessToken,
+      });
+      await waitForGraphContainer(container.id, accessToken);
+      const published = await graphRequest<{ id: string }>("POST", `/${igUserId}/media_publish`, {
+        creation_id: container.id,
+        access_token: accessToken,
+      });
+      console.log(`[Instagram Graph API] Berhasil memposting ke Story (SG): ${published.id}`);
+      return published.id;
+    } finally {
+      unregisterTempMedia([temp.token]);
+    }
+  }
 
   // 1. Web session path
   if (process.env.IG_SESSIONID?.trim()) {
