@@ -80,6 +80,7 @@ async function runWorker() {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(memoryTimer);
     console.log(`[Worker] Menerima ${signal}; menutup worker dengan bersih...`);
     server.close();
     await closeDatabase();
@@ -92,12 +93,21 @@ async function runWorker() {
     void shutdown("unhandledRejection");
   });
   let activeJobId: number | null = null;
+  let lastMemoryLogAt = 0;
   const memoryTimer = setInterval(() => {
     const memory = process.memoryUsage();
-    console.log(
-      `[Worker] Memory heap=${Math.round(memory.heapUsed / 1024 / 1024)}MB rss=${Math.round(memory.rss / 1024 / 1024)}MB activeQueueItems=${activeJobId ? 1 : 0}`
-    );
+    const heapMB = Math.round(memory.heapUsed / 1024 / 1024);
+    const rssMB = Math.round(memory.rss / 1024 / 1024);
+    const now = Date.now();
+    // Only log memory when actively processing a job, RSS is elevated (>= 250MB), or every 15 minutes
+    if (activeJobId !== null || rssMB >= 250 || now - lastMemoryLogAt >= 15 * 60_000) {
+      lastMemoryLogAt = now;
+      console.log(
+        `[Worker] Memory heap=${heapMB}MB rss=${rssMB}MB activeQueueItems=${activeJobId ? 1 : 0}`
+      );
+    }
   }, 60_000);
+  memoryTimer.unref();
 
   console.log("==================================================================");
   console.log("🚀 Simple IG Menfess Worker Started");
@@ -125,6 +135,14 @@ async function runWorker() {
 
   // Continuous worker loop
   let errorBackoffMs = 5_000;
+  let lastBlockedKey: string | null = null;
+  const logBlockedOnce = (key: string, logFn: () => void) => {
+    if (lastBlockedKey !== key) {
+      lastBlockedKey = key;
+      logFn();
+    }
+  };
+
   while (true) {
     if (shuttingDown) break;
     const config = getQueueConfig();
@@ -133,25 +151,33 @@ async function runWorker() {
     try {
       const botStatus = await getBotStatus();
       if (botStatus?.isHalted) {
-        console.warn("\n==================================================================");
-        console.warn("🛑 [WORKER HALTED] Bot sedang dalam status BERHENTI.");
-        console.warn(`Alasan: ${botStatus.haltReason || "Instagram Checkpoint / Login Failure"}`);
-        console.warn("Selesaikan verifikasi pada akun Instagram, lalu jalankan:");
-        console.warn("👉 npm run admin resume");
-        console.warn("==================================================================\n");
+        const reason = botStatus.haltReason || "Instagram Checkpoint / Login Failure";
+        logBlockedOnce(`halted:${reason}`, () => {
+          console.warn("\n==================================================================");
+          console.warn("🛑 [WORKER HALTED] Bot sedang dalam status BERHENTI.");
+          console.warn(`Alasan: ${reason}`);
+          console.warn("Selesaikan verifikasi pada akun Instagram, lalu jalankan:");
+          console.warn("👉 npm run admin resume");
+          console.warn("==================================================================\n");
+        });
         await sleep(30000);
         continue;
       }
     } catch (err) {
-      console.error("[Worker] Error checking bot status:", formatError(err));
+      const msg = formatError(err);
+      logBlockedOnce(`db-status:${msg}`, () => {
+        console.error("[Worker] Error checking bot status:", msg);
+      });
       await sleep(errorBackoffMs);
-      errorBackoffMs = Math.min(60_000, errorBackoffMs * 2);
+      errorBackoffMs = Math.min(300_000, errorBackoffMs * 2);
       continue;
     }
 
     // Check if worker is paused via BOT_PAUSED env flag
     if (isBotPaused()) {
-      console.log("[Worker] BOT_PAUSED=true terdeteksi. Worker dijeda. Menunggu 30s...");
+      logBlockedOnce("paused", () => {
+        console.log("[Worker] BOT_PAUSED=true terdeteksi. Worker dijeda (menunggu hingga BOT_PAUSED=false)...");
+      });
       await sleep(30000);
       continue;
     }
@@ -160,16 +186,21 @@ async function runWorker() {
     try {
       const todayCount = await getTodayPublishedCount();
       if (todayCount >= config.maxDailyPosts) {
-        console.log(
-          `[Worker] Batas posting harian tercapai (${todayCount}/${config.maxDailyPosts}). Tidur selama 30 menit...`
-        );
+        logBlockedOnce(`daily-limit:${todayCount}/${config.maxDailyPosts}`, () => {
+          console.log(
+            `[Worker] Batas posting harian tercapai (${todayCount}/${config.maxDailyPosts}). Tidur selama 30 menit...`
+          );
+        });
         await sleep(30 * 60 * 1000);
         continue;
       }
     } catch (err) {
-      console.error("[Worker] Error checking daily post count:", formatError(err));
+      const msg = formatError(err);
+      logBlockedOnce(`db-daily:${msg}`, () => {
+        console.error("[Worker] Error checking daily post count:", msg);
+      });
       await sleep(errorBackoffMs);
-      errorBackoffMs = Math.min(60_000, errorBackoffMs * 2);
+      errorBackoffMs = Math.min(300_000, errorBackoffMs * 2);
       continue;
     }
 
@@ -180,9 +211,11 @@ async function runWorker() {
       process.env.IG_DEV_MOCK === "true";
 
     if (!hasCreds) {
-      console.log(
-        "[Worker] ⚠️ Kredensial Instagram belum diisi di file .env (isi IG_USERNAME & IG_PASSWORD atau IG_SESSIONID). Antrean ditahan aman tanpa gagal. Menunggu 30 detik..."
-      );
+      logBlockedOnce("no-creds", () => {
+        console.log(
+          "[Worker] ⚠️ Kredensial Instagram belum diisi di file .env (isi IG_USERNAME & IG_PASSWORD atau IG_SESSIONID). Antrean ditahan aman tanpa gagal."
+        );
+      });
       await sleep(30000);
       continue;
     }
@@ -192,11 +225,21 @@ async function runWorker() {
     try {
       job = await getNextPendingMenfess();
     } catch (err) {
-      console.error("[Worker] Database query error:", formatError(err));
+      const msg = formatError(err);
+      logBlockedOnce(`db-query:${msg}`, () => {
+        console.error("[Worker] Database query error:", msg);
+      });
       await sleep(errorBackoffMs);
-      errorBackoffMs = Math.min(60_000, errorBackoffMs * 2);
+      errorBackoffMs = Math.min(300_000, errorBackoffMs * 2);
       continue;
     }
+
+    // Clear blocked state once checks & DB query succeed
+    if (lastBlockedKey !== null) {
+      console.log("[Worker] Kondisi normal kembali, melanjutkan pemantauan antrean.");
+      lastBlockedKey = null;
+    }
+    errorBackoffMs = 5_000;
 
     if (!job) {
       // No pending jobs, poll every 10 seconds
@@ -210,9 +253,12 @@ async function runWorker() {
     try {
       await withDbTimeout(db.update(menfess).set({ status: "processing" }).where(eq(menfess.id, job.id)));
     } catch (err) {
-      console.error(`[Worker] Gagal mengupdate status ke processing untuk #${job.id}:`, formatError(err));
+      const msg = formatError(err);
+      logBlockedOnce(`db-lock:${job.id}:${msg}`, () => {
+        console.error(`[Worker] Gagal mengupdate status ke processing untuk #${job.id}:`, msg);
+      });
       await sleep(errorBackoffMs);
-      errorBackoffMs = Math.min(60_000, errorBackoffMs * 2);
+      errorBackoffMs = Math.min(300_000, errorBackoffMs * 2);
       continue;
     }
     activeJobId = job.id;

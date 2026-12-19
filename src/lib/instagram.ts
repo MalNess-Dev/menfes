@@ -154,10 +154,20 @@ async function parseIgWebJsonResponse<T>(res: Response, context: string): Promis
   try {
     return JSON.parse(rawText) as T;
   } catch {
-    const lower = rawText.toLowerCase();
-    if (lower.includes("checkpoint") || lower.includes("challenge")) {
+    const titleMatch = rawText.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const pageTitle = titleMatch?.[1]?.trim() || "";
+    const lowerTitle = pageTitle.toLowerCase();
+    const isShortNonSpa = rawText.length < 20_000;
+    const lowerShort = isShortNonSpa ? rawText.toLowerCase() : "";
+
+    if (
+      lowerTitle.includes("challenge") ||
+      lowerTitle.includes("checkpoint") ||
+      lowerShort.includes("checkpoint_required") ||
+      lowerShort.includes("challenge_required")
+    ) {
       const checkpointErr = new Error(
-        `Instagram meminta verifikasi keamanan (HTTP ${res.status}) saat ${context}.`
+        `Instagram meminta verifikasi keamanan (HTTP ${res.status}, title="${pageTitle}") saat ${context}.`
       );
       checkpointErr.name = "IgCheckpointError";
       throw checkpointErr;
@@ -165,18 +175,24 @@ async function parseIgWebJsonResponse<T>(res: Response, context: string): Promis
     if (
       res.status === 401 ||
       res.status === 403 ||
-      lower.includes("accounts/login") ||
-      lower.includes("<!doctype") ||
-      lower.includes("<html")
+      lowerTitle.includes("login") ||
+      lowerShort.includes("accounts/login")
     ) {
       const loginErr = new Error(
-        `Instagram mengembalikan halaman HTML (HTTP ${res.status}) saat ${context}, kemungkinan IG_SESSIONID sudah kadaluarsa atau diblokir sementara. Silakan perbarui IG_SESSIONID di .env.`
+        `Instagram sesi tidak valid / login diperlukan (HTTP ${res.status}, title="${pageTitle}") saat ${context}.`
       );
       loginErr.name = "IgLoginRequiredError";
       throw loginErr;
     }
+    const snippet = rawText
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 150);
     throw new Error(
-      `${context} gagal (HTTP ${res.status}): respons bukan JSON (${rawText.slice(0, 120)})`
+      `${context} gagal (HTTP ${res.status}, title="${pageTitle || "-"}"): respons bukan JSON (${snippet || "empty"})`
     );
   }
 }
@@ -217,6 +233,7 @@ async function uploadPhotoToWeb(
       "Content-Length": buffer.length.toString(),
       "X-IG-App-ID": "936619743392459",
       "X-ASBD-ID": "129477",
+      Origin: "https://www.instagram.com",
       Referer: "https://www.instagram.com/",
     },
     body: new Uint8Array(buffer),
