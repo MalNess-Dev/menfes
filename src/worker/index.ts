@@ -27,6 +27,7 @@ import {
   buildCaption,
   IgCheckpointError,
   IgLoginRequiredError,
+  IgFeedbackRequiredError,
 } from "../lib/instagram";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -389,6 +390,30 @@ async function runWorker() {
         console.error("Worker otomatis dihentikan untuk melindungi akun.");
         console.error("Alasan ini disimpan di database dan tampil di: npm run admin status");
         console.error("==================================================================\n");
+      }
+
+      const isFeedbackLimit =
+        error instanceof IgFeedbackRequiredError ||
+        err.name === "IgFeedbackRequiredError" ||
+        err.message?.toLowerCase().includes("feedback_required");
+
+      if (isFeedbackLimit) {
+        // Return job to pending without consuming retryCount, and cool down for 30 minutes
+        await withDbTimeout(db
+          .update(menfess)
+          .set({
+            status: "pending",
+            errorMessage: err.message.slice(0, 500),
+          })
+          .where(eq(menfess.id, job.id)));
+
+        console.warn(
+          `⏳ [Worker] Instagram membatasi aksi sementara (feedback_required) pada #${job.id}. Menunggu cooldown 30 menit agar akun aman...`
+        );
+        slideBuffers.length = 0;
+        activeJobId = null;
+        await sleep(30 * 60 * 1000);
+        continue;
       }
 
       const nextRetry = job.retryCount + 1;

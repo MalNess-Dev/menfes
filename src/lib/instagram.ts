@@ -10,6 +10,62 @@ import sharp from "sharp";
 
 export { IgCheckpointError, IgLoginRequiredError };
 
+export class IgFeedbackRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IgFeedbackRequiredError";
+  }
+}
+
+const WEB_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+function buildWebApiHeaders(
+  auth: { cookieHeader: string; csrfToken: string },
+  extra: Record<string, string> = {}
+): Record<string, string> {
+  return {
+    "User-Agent": WEB_USER_AGENT,
+    Accept: "*/*",
+    Cookie: auth.cookieHeader,
+    "X-CSRFToken": auth.csrfToken,
+    "X-IG-App-ID": "936619743392459",
+    "X-ASBD-ID": "129477",
+    "X-Instagram-AJAX": "1",
+    "X-Requested-With": "XMLHttpRequest",
+    Origin: "https://www.instagram.com",
+    Referer: "https://www.instagram.com/",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Dest": "empty",
+    ...extra,
+  };
+}
+
+function assertWebUploadSuccess(
+  configData: WebUploadResult & { spam?: boolean; feedback_message?: string },
+  context: string
+): asserts configData is WebUploadResult & { media: NonNullable<WebUploadResult["media"]> } {
+  if (configData.status === "ok" && configData.media) return;
+
+  if (configData.message?.includes("checkpoint_required")) {
+    const checkpointErr = new Error("Instagram checkpoint_required terdeteksi.");
+    checkpointErr.name = "IgCheckpointError";
+    throw checkpointErr;
+  }
+  if (configData.message?.includes("login_required")) {
+    const loginErr = new Error("Instagram session expired (login_required).");
+    loginErr.name = "IgLoginRequiredError";
+    throw loginErr;
+  }
+  if (configData.message?.includes("feedback_required") || configData.spam) {
+    throw new IgFeedbackRequiredError(
+      `Instagram sementara membatasi aksi (feedback_required): ${configData.feedback_message || configData.message || "Try Again Later"}`
+    );
+  }
+  throw new Error(`${context} gagal: ${configData.message || JSON.stringify(configData).slice(0, 500)}`);
+}
+
 interface WebUploadResult {
   status: string;
   media?: {
@@ -96,8 +152,7 @@ async function getWebAuthContext(): Promise<{ cookieHeader: string; csrfToken: s
   const homeRes = await fetchWithTimeout("https://www.instagram.com/", {
     redirect: "manual",
     headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "User-Agent": WEB_USER_AGENT,
       Cookie: `sessionid=${sid}; ds_user_id=${userId}`,
     },
   });
@@ -220,10 +275,7 @@ async function uploadPhotoToWeb(
   const res = await fetchWithTimeout(`https://www.instagram.com/rupload_igphoto/${name}`, {
     method: "POST",
     redirect: "manual",
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-      Cookie: authContext.cookieHeader,
-      "X-CSRFToken": authContext.csrfToken,
+    headers: buildWebApiHeaders(authContext, {
       "X-Entity-Type": "image/jpeg",
       Offset: "0",
       "X-Entity-Name": name,
@@ -231,11 +283,7 @@ async function uploadPhotoToWeb(
       "X-Instagram-Rupload-Params": JSON.stringify(ruploadParams),
       "Content-Type": "application/octet-stream",
       "Content-Length": buffer.length.toString(),
-      "X-IG-App-ID": "936619743392459",
-      "X-ASBD-ID": "129477",
-      Origin: "https://www.instagram.com",
-      Referer: "https://www.instagram.com/",
-    },
+    }),
     body: new Uint8Array(buffer),
   });
   const data = await parseIgWebJsonResponse<{ status: string }>(res, "rupload_igphoto");
@@ -268,32 +316,13 @@ export async function publishImage(buffer: Buffer, caption: string): Promise<Pub
     const configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure/", {
       method: "POST",
       redirect: "manual",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Cookie: auth.cookieHeader,
-        "X-CSRFToken": auth.csrfToken,
-        "X-IG-App-ID": "936619743392459",
-        "X-ASBD-ID": "129477",
-        "X-Requested-With": "XMLHttpRequest",
-        Referer: "https://www.instagram.com/",
+      headers: buildWebApiHeaders(auth, {
         "Content-Type": "application/x-www-form-urlencoded",
-      },
+      }),
       body: form.toString(),
     });
     const configData = await parseIgWebJsonResponse<WebUploadResult>(configRes, "media/configure");
-    if (configData.status !== "ok" || !configData.media) {
-      if (configData.message?.includes("checkpoint_required")) {
-        const checkpointErr = new Error("Instagram checkpoint_required terdeteksi.");
-        checkpointErr.name = "IgCheckpointError";
-        throw checkpointErr;
-      }
-      if (configData.message?.includes("login_required")) {
-        const loginErr = new Error("Instagram session expired (login_required).");
-        loginErr.name = "IgLoginRequiredError";
-        throw loginErr;
-      }
-      throw new Error(`Konfigurasi media gagal: ${configData.message || JSON.stringify(configData).slice(0, 500)}`);
-    }
+    assertWebUploadSuccess(configData, "Konfigurasi media");
     const code = configData.media.code;
     const postCode = code ? ` (https://www.instagram.com/p/${code}/)` : "";
     console.log(`[Instagram Web] Berhasil memposting ke feed: ${configData.media.id}${postCode}`);
@@ -373,16 +402,9 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
     const configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_sidecar/", {
       method: "POST",
       redirect: "manual",
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Cookie: auth.cookieHeader,
-        "X-CSRFToken": auth.csrfToken,
-        "X-IG-App-ID": "936619743392459",
-        "X-ASBD-ID": "129477",
-        "X-Requested-With": "XMLHttpRequest",
-        Referer: "https://www.instagram.com/",
+      headers: buildWebApiHeaders(auth, {
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify(payload),
     });
 
@@ -390,20 +412,7 @@ export async function publishAlbum(buffers: Buffer[], caption: string): Promise<
       configRes,
       "media/configure_sidecar"
     );
-
-    if (configData.status !== "ok" || !configData.media) {
-      if (configData.message?.includes("checkpoint_required")) {
-        const checkpointErr = new Error("Instagram checkpoint_required terdeteksi.");
-        checkpointErr.name = "IgCheckpointError";
-        throw checkpointErr;
-      }
-      if (configData.message?.includes("login_required")) {
-        const loginErr = new Error("Instagram session expired (login_required).");
-        loginErr.name = "IgLoginRequiredError";
-        throw loginErr;
-      }
-      throw new Error(`Konfigurasi carousel gagal: ${configData.message || JSON.stringify(configData).slice(0, 500)}`);
-    }
+    assertWebUploadSuccess(configData, "Konfigurasi carousel");
 
     const code = configData.media.code;
     const postCode = code ? ` (https://www.instagram.com/p/${code}/)` : "";
@@ -567,17 +576,9 @@ export async function publishStory(
     let configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_to_story/", {
       method: "POST",
       redirect: "manual",
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Cookie: auth.cookieHeader,
-        "X-CSRFToken": auth.csrfToken,
-        "X-IG-App-ID": "936619743392459",
-        "X-ASBD-ID": "129477",
-        "X-Requested-With": "XMLHttpRequest",
-        Referer: "https://www.instagram.com/",
+      headers: buildWebApiHeaders(auth, {
         "Content-Type": "application/x-www-form-urlencoded",
-      },
+      }),
       body: form.toString(),
     });
 
@@ -600,17 +601,9 @@ export async function publishStory(
         configRes = await fetchWithTimeout("https://www.instagram.com/api/v1/media/configure_to_story/", {
           method: "POST",
           redirect: "manual",
-          headers: {
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            Cookie: auth.cookieHeader,
-            "X-CSRFToken": auth.csrfToken,
-            "X-IG-App-ID": "936619743392459",
-            "X-ASBD-ID": "129477",
-            "X-Requested-With": "XMLHttpRequest",
-            Referer: "https://www.instagram.com/",
+          headers: buildWebApiHeaders(auth, {
             "Content-Type": "application/x-www-form-urlencoded",
-          },
+          }),
           body: simpleForm.toString(),
         });
         configData = await parseIgWebJsonResponse<WebUploadResult>(
@@ -622,19 +615,7 @@ export async function publishStory(
       }
     }
 
-    if (configData.status !== "ok" || !configData.media) {
-      if (configData.message?.includes("checkpoint_required")) {
-        const checkpointErr = new Error("Instagram checkpoint_required terdeteksi.");
-        checkpointErr.name = "IgCheckpointError";
-        throw checkpointErr;
-      }
-      if (configData.message?.includes("login_required")) {
-        const loginErr = new Error("Instagram session expired (login_required).");
-        loginErr.name = "IgLoginRequiredError";
-        throw loginErr;
-      }
-      throw new Error(`Konfigurasi story gagal: ${configData.message || JSON.stringify(configData).slice(0, 500)}`);
-    }
+    assertWebUploadSuccess(configData, "Konfigurasi story");
 
     console.log(
       `[Instagram Web] Berhasil memposting ke Story (SG): ${configData.media.id}${
