@@ -1,0 +1,6 @@
+{
+  "menfess": {
+    "submitted": "Pesan menfess berhasil dikirim dan berada di antrean ke-{queuePosition}!",
+    "dailyLimitReached": "Pesan berhasil dikirim dan masuk antrean ke-{queuePosition}! Kuota postingan harian Instagram hari ini telah mencapai batas ({todayPublishedCount}/{maxDailyPosts}). Pesanmu tetap aman dalam antrean dan akan otomatis diunggah besok sesuai urutan."
+  }
+}

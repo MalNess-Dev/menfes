@@ -6,6 +6,7 @@ import { hashIp, checkSessionAndIpLimit } from "@/lib/ratelimit";
 import { splitMessageIntoSlides } from "@/lib/slides";
 import { getClientIp, parseDeviceType } from "@/lib/security";
 import { getQueuePosition, getQueueInfo } from "@/lib/queue";
+import messages from "@/messages/id.json";
 
 export async function GET() {
   try {
@@ -162,6 +163,9 @@ export async function POST(request: NextRequest) {
     const queuePosition = await getQueuePosition(newMenfess.id);
     const queueInfo = await getQueueInfo();
 
+    const submittedMessage = messages.menfess.submitted;
+    const dailyLimitMessage = messages.menfess.dailyLimitReached;
+
     const response = NextResponse.json(
       {
         success: true,
@@ -175,8 +179,8 @@ export async function POST(request: NextRequest) {
         todayPublishedCount: queueInfo.todayPublishedCount,
         maxDailyPosts: queueInfo.maxDailyPosts,
         message: queueInfo.isDailyLimitReached
-          ? `Pesan berhasil dikirim dan masuk antrean ke-${queuePosition}! Kuota postingan harian Instagram hari ini telah mencapai batas (${queueInfo.todayPublishedCount}/${queueInfo.maxDailyPosts}). Pesanmu tetap aman dalam antrean dan akan otomatis diunggah besok sesuai urutan.`
-          : `Pesan menfess berhasil dikirim dan berada di antrean ke-${queuePosition}!`,
+          ? dailyLimitMessage
+          : submittedMessage,
         data: {
           id: newMenfess.id,
           slideCount,
